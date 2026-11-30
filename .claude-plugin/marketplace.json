@@ -1,0 +1,19 @@
+{
+  "name": "skeleton-crew",
+  "owner": {
+    "name": "Ashok",
+    "email": "mvashok554@gmail.com"
+  },
+  "metadata": {
+    "description": "One-plugin marketplace for Skeleton Crew. Add this repository as a marketplace, then install the skeleton-crew plugin from it."
+  },
+  "plugins": [
+    {
+      "name": "skeleton-crew",
+      "source": "./",
+      "description": "A nine-agent engineering team for one developer, with hook-enforced gates.",
+      "version": "0.1.0",
+      "category": "productivity"
+    }
+  ]
+}

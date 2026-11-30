@@ -1,0 +1,14 @@
+{
+  "name": "skeleton-crew",
+  "version": "0.1.0",
+  "description": "A nine-agent engineering team for one developer. You lead: approve plans, merge pull requests. Agents brief, design, build, test and review, with gates enforced by hooks.",
+  "author": {
+    "name": "Ashok",
+    "email": "mvashok554@gmail.com",
+    "url": "https://github.com/VENKATAASHOK"
+  },
+  "homepage": "https://github.com/VENKATAASHOK/skeleton-crew",
+  "repository": "https://github.com/VENKATAASHOK/skeleton-crew",
+  "license": "MIT",
+  "keywords": ["agents", "engineering-team", "hooks", "gates", "code-review", "workflow"]
+}
