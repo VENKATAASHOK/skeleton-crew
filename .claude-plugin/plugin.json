@@ -1,0 +1,10 @@
+{
+  "name": "skeleton-crew",
+  "version": "0.1.0",
+  "description": "Guardrails and a generated agent team for Claude Code. Scans your repo, proposes builders by area with evidence, and enforces no-merge, protected branches, blocked commands and ownership with hooks, not prompts.",
+  "author": { "name": "Ashok", "email": "mvashok554@gmail.com" },
+  "homepage": "https://github.com/VENKATAASHOK/skeleton-crew",
+  "repository": "https://github.com/VENKATAASHOK/skeleton-crew",
+  "license": "MIT",
+  "keywords": ["guardrails", "hooks", "agents", "code-review", "safety", "team"]
+}

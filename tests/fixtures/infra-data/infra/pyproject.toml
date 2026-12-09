@@ -1,0 +1,3 @@
+[project]
+name = "infra"
+dependencies = ["pulumi>=3.0", "pulumi-aws"]

@@ -1,0 +1,1 @@
+{"name":"ui","scripts":{"test":"vitest run","lint":"eslint .","build":"tsc -b && vite build"},"dependencies":{"react":"^18.3.0"},"devDependencies":{"typescript":"^5.4.0","vite":"^5.0.0"}}

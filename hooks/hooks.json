@@ -1,0 +1,19 @@
+{
+  "description": "Skeleton Crew guard: denies merges, pushes to protected branches, blocked commands, secret reads and out-of-ownership edits before the tool runs.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/guard.py"],
+            "timeout": 10,
+            "statusMessage": "Skeleton Crew guard"
+          }
+        ]
+      }
+    ]
+  }
+}

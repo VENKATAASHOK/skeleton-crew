@@ -1,0 +1,5 @@
+[project]
+name = "api"
+dependencies = ["fastapi>=0.110", "sqlalchemy"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]

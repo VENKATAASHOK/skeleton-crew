@@ -1,0 +1,19 @@
+definitions:
+  steps: []
+pipelines:
+  branches:
+    'master':
+      - step:
+          script:
+            - ./platforms/data/deploy.sh --ci --environment prod
+
+    # baseline producer only, not a gate
+    'mainline/gsl-path2':
+      - step:
+          script:
+            - pipe: sonarsource/sonarcloud-scan:4.0.0
+  pull-requests:
+    '**':
+      - step:
+          script:
+            - pytest

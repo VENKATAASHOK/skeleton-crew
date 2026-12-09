@@ -1,0 +1,15 @@
+pipelines:
+  pull-requests:
+    '**':
+      - step:
+          script:
+            - pytest
+  branches:
+    master:
+      - step:
+          script:
+            - ./scripts/deploy.sh --environment prod
+    mainline/*:
+      - step:
+          script:
+            - echo lint

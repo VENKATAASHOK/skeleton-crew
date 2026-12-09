@@ -1,0 +1,12 @@
+{
+  "name": "skeleton-crew",
+  "owner": { "name": "Ashok" },
+  "description": "Skeleton Crew: guardrails and a generated agent team for Claude Code.",
+  "plugins": [
+    {
+      "name": "skeleton-crew",
+      "source": "./",
+      "description": "Guardrails and a generated agent team for Claude Code."
+    }
+  ]
+}
