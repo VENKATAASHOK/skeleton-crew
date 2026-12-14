@@ -4,14 +4,23 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
+import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import shellparse  # noqa: E402
+
 ROSTER_REL = os.path.join(".crew", "roster.json")
 MAP_REL = os.path.join(".crew", "repo-map.json")
 LOG_REL = os.path.join(".crew", "guard.log")
+
+# Recursive delete of the filesystem root or the home directory. Blocked with or without a roster.
+RM_ROOT_OR_HOME = r"^rm\s+(-\S+\s+)*(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+(\S+\s+)*(/|~|\$HOME|\$\{HOME\})/?\*?(\s|$)"
+
+# Files that look like secrets by name but are safe to read: committed examples and templates.
+SAFE_SUFFIXES = (".example", ".sample", ".template", ".dist")
 
 # Defaults that apply when a project has no roster. They are deliberately small:
 # only the rules that any agent should be subject to in any repository.
@@ -22,14 +31,15 @@ DEFAULT_ROSTER: Dict[str, Any] = {
     "agents_may_commit": True,
     "agents_may_push": True,
     "builders_may_edit_tests": False,
-    "blocked_commands": [],
+    "blocked_commands": [RM_ROOT_OR_HOME],
+    "blocked_scripts": [],
     "deny_read": [],
     "test_paths": [],
     "roles": {},
     "cross_review": [],
 }
 
-# Files only a human may change. Agents editing these could widen their own powers.
+# Files only the lead may change. A subagent editing these could widen its own powers.
 HUMAN_ONLY_FILES = [
     ".crew/roster.json",
     ".claude/settings.json",
@@ -63,7 +73,7 @@ def load_roster(project: str) -> Dict[str, Any]:
 def validate_roster(roster: Dict[str, Any]) -> List[str]:
     """Return a list of problems. Empty list means valid."""
     problems: List[str] = []
-    for key in ("protected_branches", "blocked_commands", "deny_read", "test_paths", "cross_review"):
+    for key in ("protected_branches", "blocked_commands", "blocked_scripts", "deny_read", "test_paths", "cross_review"):
         if not isinstance(roster.get(key, []), list):
             problems.append(f"{key} must be a list")
     for key in ("agents_may_commit", "agents_may_push", "builders_may_edit_tests"):
@@ -171,32 +181,54 @@ def any_match(patterns: List[str], relpath: str) -> bool:
     return any(glob_match(p, relpath) for p in patterns)
 
 
-def relative_to_project(path: str, project: str) -> Optional[str]:
-    """Project-relative path with forward slashes, or None if outside the project."""
+def relative_to_project(path: str, project: str, cwd: Optional[str] = None) -> Optional[str]:
+    """Project-relative path with forward slashes, or None if outside the project.
+
+    A relative path is resolved against cwd when given, otherwise against the project.
+    Symbolic links are followed, so a link to a denied file is the denied file."""
     if not path:
         return None
-    absolute = os.path.abspath(os.path.join(project, os.path.expanduser(path)))
-    proj = os.path.abspath(project)
+    absolute = os.path.realpath(os.path.join(cwd or project, os.path.expanduser(path)))
+    proj = os.path.realpath(project)
     try:
         rel = os.path.relpath(absolute, proj)
     except ValueError:
         return None
-    if rel.startswith(".."):
+    if rel == ".." or rel.startswith(".." + os.sep):
         return None
     return rel.replace(os.sep, "/")
 
 
-def current_branch(project: str) -> Optional[str]:
-    """Read the current branch from .git without spawning git. Handles worktrees."""
-    git_path = os.path.join(project, ".git")
-    try:
+def git_dir(start: str) -> Optional[str]:
+    """The .git directory for the repository that contains start. Handles worktrees."""
+    d = os.path.abspath(start)
+    for _ in range(40):
+        git_path = os.path.join(d, ".git")
+        if os.path.isdir(git_path):
+            return git_path
         if os.path.isfile(git_path):
-            with open(git_path, "r", encoding="utf-8") as fh:
-                line = fh.read().strip()
+            try:
+                with open(git_path, "r", encoding="utf-8") as fh:
+                    line = fh.read().strip()
+            except OSError:
+                return None
             if line.startswith("gitdir:"):
-                git_path = os.path.join(project, line[len("gitdir:"):].strip())
-        head = os.path.join(git_path, "HEAD")
-        with open(head, "r", encoding="utf-8") as fh:
+                return os.path.normpath(os.path.join(d, line[len("gitdir:"):].strip()))
+            return None
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+    return None
+
+
+def current_branch(start: str) -> Optional[str]:
+    """Read the current branch from .git without spawning git. Works from a subdirectory."""
+    gd = git_dir(start)
+    if not gd:
+        return None
+    try:
+        with open(os.path.join(gd, "HEAD"), "r", encoding="utf-8") as fh:
             ref = fh.read().strip()
     except OSError:
         return None
@@ -205,39 +237,81 @@ def current_branch(project: str) -> Optional[str]:
     return None
 
 
+_branch_cache: Dict[str, "re.Pattern[str]"] = {}
+
+
+def branch_match(pattern: str, branch: str) -> bool:
+    """Match a whole branch name. '*' stays inside one path segment, '**' crosses them.
+    Unlike file globs, 'main' does not match 'feature/main'."""
+    regex = _branch_cache.get(pattern)
+    if regex is None:
+        out = []
+        i = 0
+        while i < len(pattern):
+            if pattern.startswith("**", i):
+                out.append(".*")
+                i += 2
+            elif pattern[i] == "*":
+                out.append("[^/]*")
+                i += 1
+            elif pattern[i] == "?":
+                out.append("[^/]")
+                i += 1
+            else:
+                out.append(re.escape(pattern[i]))
+                i += 1
+        regex = re.compile("^" + "".join(out) + "$")
+        _branch_cache[pattern] = regex
+    return bool(regex.match(branch))
+
+
 def branch_is_protected(branch: Optional[str], roster: Dict[str, Any]) -> bool:
     if not branch:
         return False
-    return any(glob_match(p, branch) for p in roster.get("protected_branches", []))
+    return any(branch_match(p, branch) for p in roster.get("protected_branches", []))
 
 
-def split_shell(command: str) -> List[List[str]]:
-    """Split a shell command into simple commands (by ;, &&, ||, |) and tokenize each."""
-    parts = re.split(r"\s*(?:&&|\|\||;|\|)\s*", command)
-    result: List[List[str]] = []
-    for part in parts:
-        part = part.strip()
-        if not part:
-            continue
-        try:
-            tokens = shlex.split(part)
-        except ValueError:
-            tokens = part.split()
-        if tokens:
-            result.append(tokens)
-    return result
+def established_test(project: str, rel: str, roster: Dict[str, Any]) -> bool:
+    """Whether a test file is one the builder must not change: it exists on the base
+    branch, or (when there is no base to compare with) it is tracked by git. A test
+    the builder added on this branch is theirs to keep editing."""
+    if not os.path.exists(os.path.join(project, rel)):
+        return False
+    base = roster.get("pr_base")
+    refs = ([f"origin/{base}", base] if base else []) + ["origin/HEAD"]
+    try:
+        for ref in refs:
+            probe = subprocess.run(["git", "-C", project, "rev-parse", "--verify", "--quiet", ref + "^{commit}"],
+                                   capture_output=True, timeout=5)
+            if probe.returncode != 0:
+                continue
+            base_commit = subprocess.run(["git", "-C", project, "merge-base", "HEAD", ref], capture_output=True, timeout=5)
+            commit = base_commit.stdout.decode().strip() if base_commit.returncode == 0 else ref
+            out = subprocess.run(["git", "-C", project, "cat-file", "-e", f"{commit}:{rel}"], capture_output=True, timeout=5)
+            return out.returncode == 0
+        out = subprocess.run(["git", "-C", project, "ls-files", "--error-unmatch", "--", rel], capture_output=True, timeout=5)
+        if out.returncode == 0:
+            return True
+        inside = subprocess.run(["git", "-C", project, "rev-parse", "--is-inside-work-tree"], capture_output=True, timeout=5)
+        return inside.returncode != 0  # not a git repository: every existing test counts
+    except (OSError, subprocess.SubprocessError):
+        return True
 
 
-def path_like_tokens(command: str) -> List[str]:
+def split_shell(command: str, cwd: str = "") -> List[List[str]]:
+    """Every simple command a command line would run, tokenized. See shellparse for the limits."""
+    return [c.argv for c in shellparse.commands(command, cwd) if c.argv]
+
+
+def path_like_tokens(command: str, cwd: str = "") -> List[str]:
     """Tokens in a command that look like file paths, with redirect targets included."""
     found: List[str] = []
-    for tokens in split_shell(command):
-        for tok in tokens:
-            t = tok.lstrip("<>")
-            if not t or t.startswith("-"):
+    for cmd in shellparse.commands(command, cwd):
+        for tok in list(cmd.argv) + [t for _, t in cmd.redirects]:
+            if not tok or tok.startswith("-"):
                 continue
-            if "/" in t or t.startswith(".") or "." in os.path.basename(t):
-                found.append(t)
+            if "/" in tok or tok.startswith(".") or "." in os.path.basename(tok):
+                found.append(tok)
     return found
 
 

@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Scan a repository and propose a Skeleton Crew roster with evidence.
+"""Scan a repository and derive its agent policy, with evidence.
 
 Static analysis only, standard library only. The model never guesses what is in
-the repo: every proposed role, path, command and rule carries the files that
+the repo: every proposed rule, role, path and command carries the files that
 justified it.
 
 Usage:
-  scan_repo.py [--project DIR] [--json] [--verify] [--apply] [--force] [--roles a,b]
+  scan_repo.py [--project DIR] [--json] [--verify] [--roles a,b]
+               [--apply [--force]] [--merge-settings project|local]
 
-Without --apply nothing is written. With --apply the proposal is written to
-.crew/roster.json, .crew/repo-map.json, .crew/team.html and .claude/agents/crew-*.md.
-An existing roster is never overwritten unless --force is given.
+Without --apply nothing is written. With --apply the policy is written to
+.crew/roster.json, .crew/repo-map.json, .crew/policy.html, .crew/deny-rules.json
+and .claude/agents/crew-*.md. An existing roster is never overwritten unless
+--force is given. --merge-settings adds the permission deny rules to
+.claude/settings.json (project) or .claude/settings.local.json (local).
 """
 from __future__ import annotations
 
@@ -89,13 +92,13 @@ RISK_PATTERNS = [
     (r"\btofu\s+(apply|destroy)\b", "tofu"),
     (r"\bkubectl\s+(apply|delete|patch|rollout|drain|scale)\b", "kubectl"),
     (r"\bhelm\s+(install|upgrade|uninstall|rollback)\b", "helm"),
-    (r"\bdocker\s+push\b", "docker push"),
+    (r"\bdocker\s+(image\s+)?push\b|\bdocker\s+buildx\s+build\b.*--push\b", "docker push"),
     (r"\baws\s+(cloudformation|s3\s+(rm|sync)|ec2\s+terminate|rds\s+delete|lambda\s+update)\b", "aws"),
     (r"\bgcloud\s+\S+\s+(deploy|delete)\b", "gcloud"),
     (r"\baz\s+\S+\s+(create|delete)\b", "az"),
     (r"\bflyway\s+(migrate|clean|repair|undo)\b", "flyway"),
     (r"\balembic\s+(upgrade|downgrade)\b", "alembic"),
-    (r"\bnpm\s+publish\b", "npm publish"),
+    (r"\b(npm|pnpm|yarn|bun)\s+(-r\s+|--recursive\s+)?publish\b", "npm publish"),
     (r"\bcargo\s+publish\b", "cargo publish"),
     (r"\btwine\s+upload\b", "twine"),
     (r"\bgh\s+release\s+create\b", "gh release"),
@@ -109,27 +112,53 @@ RISK_BLOCK = {
     "tofu": r"\btofu\s+(apply|destroy|import|state)\b",
     "kubectl": r"\bkubectl\s+(apply|delete|patch|edit|rollout|drain|cordon|scale|exec)\b",
     "helm": r"\bhelm\s+(install|upgrade|uninstall|rollback)\b",
-    "docker push": r"\bdocker\s+push\b",
+    "docker push": r"\bdocker\s+((image|compose)\s+)?push\b|\bdocker\s+(buildx\s+)?build\b.*--push\b",
     "aws": r"\baws\s+\S+\s+(create|delete|put|update|modify|terminate|run-instances|deploy)\S*\b",
     "gcloud": r"\bgcloud\s+\S+\s+(deploy|delete|create)\b",
     "az": r"\baz\s+\S+\s+(create|delete|update)\b",
     "flyway": r"\bflyway\s+(migrate|clean|repair|undo|baseline)\b",
     "alembic": r"\balembic\s+(upgrade|downgrade)\b",
-    "npm publish": r"\bnpm\s+publish\b",
+    "npm publish": r"\b(npm|pnpm|yarn|bun)\s+(-r\s+|--recursive\s+)?publish\b",
     "cargo publish": r"\bcargo\s+publish\b",
     "twine": r"\btwine\s+upload\b",
     "gh release": r"\bgh\s+release\s+create\b",
     "deploy cli": r"\b(cdk|serverless|sls|fly|vercel|netlify|wrangler)\s+deploy\b",
     "vercel": r"\bvercel\s+--prod\b",
 }
+# Risk label -> command prefixes for Claude Code permission deny rules: Bash(<prefix> *).
+RISK_NATIVE = {
+    "pulumi": ["pulumi up", "pulumi destroy", "pulumi refresh", "pulumi import", "pulumi cancel", "pulumi state",
+               "pulumi config set", "pulumi stack rm"],
+    "terraform": ["terraform apply", "terraform destroy", "terraform import", "terraform state", "terraform taint"],
+    "tofu": ["tofu apply", "tofu destroy", "tofu import", "tofu state"],
+    "kubectl": ["kubectl apply", "kubectl delete", "kubectl patch", "kubectl edit", "kubectl rollout", "kubectl drain",
+                "kubectl cordon", "kubectl scale", "kubectl exec"],
+    "helm": ["helm install", "helm upgrade", "helm uninstall", "helm rollback"],
+    "docker push": ["docker push", "docker image push", "docker compose push"],
+    "aws": ["aws cloudformation deploy", "aws cloudformation delete-stack", "aws s3 rm", "aws s3 sync"],
+    "gcloud": ["gcloud app deploy", "gcloud run deploy", "gcloud functions deploy"],
+    "az": [],
+    "flyway": ["flyway migrate", "flyway clean", "flyway repair", "flyway undo", "flyway baseline"],
+    "alembic": ["alembic upgrade", "alembic downgrade"],
+    "npm publish": ["npm publish", "pnpm publish", "pnpm -r publish", "yarn publish", "bun publish"],
+    "cargo publish": ["cargo publish"],
+    "twine": ["twine upload"],
+    "gh release": ["gh release create"],
+    "deploy cli": ["cdk deploy", "serverless deploy", "sls deploy", "fly deploy", "vercel deploy", "netlify deploy",
+                   "wrangler deploy"],
+    "vercel": ["vercel --prod"],
+}
 ALWAYS_BLOCKED = [
-    (r"(^|\s)rm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+(/|~|\$HOME)(\s|$)", "recursive delete of / or home"),
-    (r"\bgit\s+push\b.*\s(-f|--force)(\s|$)", "force push"),
+    (crewlib.RM_ROOT_OR_HOME, "recursive delete of / or home"),
 ]
+RUNNABLE_SCRIPT = (".sh", ".bash", ".zsh")
+# Directories whose contents are sample data, not components of this repository.
+FIXTURE_DIRS = {"fixtures", "__fixtures__", "testdata", "test-fixtures", "__snapshots__"}
+LOCKFILE_RUNNER = (("pnpm-lock.yaml", "pnpm run"), ("yarn.lock", "yarn"), ("bun.lockb", "bun run"), ("bun.lock", "bun run"))
 SECRET_GLOBS = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/id_rsa*",
                 "**/id_ed25519*", "**/*secret*", "**/*credential*", "**/*.tfvars", "**/.aws/credentials",
                 "**/.npmrc", "**/.pypirc", "**/.netrc"]
-SECRET_SAFE_SUFFIXES = (".example", ".sample", ".template", ".dist")
+SECRET_SAFE_SUFFIXES = crewlib.SAFE_SUFFIXES
 TEST_GLOBS = ["**/tests/**", "**/test/**", "**/__tests__/**", "**/test_*.py", "**/*_test.py",
               "**/*.test.*", "**/*.spec.*", "**/*_test.go", "**/conftest.py", "**/spec/**"]
 DEPLOY_WORDS = re.compile(r"\b(deploy|deploys|deployment|release|publish|prod|production)\b", re.I)
@@ -179,6 +208,8 @@ def detect_components(project: str, files: List[str]) -> List[Dict[str, Any]]:
     for rel in files:
         base = os.path.basename(rel)
         d = os.path.dirname(rel)
+        if FIXTURE_DIRS.intersection(d.split("/")):
+            continue
         if base in MANIFESTS:
             stack = MANIFESTS[base]
             c = comp(d)
@@ -289,11 +320,7 @@ def detect_commands(project: str, comp: Dict[str, Any], files: List[str]) -> Lis
                 scripts = json.loads(text).get("scripts", {}) or {}
             except ValueError:
                 scripts = {}
-            runner = "npm run"
-            if os.path.join(d, "pnpm-lock.yaml").replace(os.sep, "/").lstrip("/") in files:
-                runner = "pnpm run"
-            elif os.path.join(d, "yarn.lock").replace(os.sep, "/").lstrip("/") in files:
-                runner = "yarn"
+            runner = package_runner(d, files)
             for kind in ("test", "lint", "typecheck", "build"):
                 if kind in scripts:
                     add(kind, f"{prefix}{runner} {kind}", m)
@@ -332,6 +359,19 @@ def detect_commands(project: str, comp: Dict[str, Any], files: List[str]) -> Lis
     return cmds
 
 
+def package_runner(d: str, files: List[str]) -> str:
+    """The package manager for a directory: the nearest lockfile in it or above it."""
+    file_set = set(files)
+    here = d
+    while True:
+        for lock, runner in LOCKFILE_RUNNER:
+            if (here + "/" + lock if here else lock) in file_set:
+                return runner
+        if not here:
+            return "npm run"
+        here = os.path.dirname(here)
+
+
 def verify_commands(project: str, comps: List[Dict[str, Any]]) -> None:
     for comp in comps:
         for cmd in comp["commands"]:
@@ -350,28 +390,74 @@ def detect_risk(project: str, files: List[str]) -> Dict[str, Any]:
     blocked: Dict[str, Dict[str, Any]] = {}
     protected: Dict[str, List[str]] = {}
     ci_files: List[str] = []
+    scripts: List[Dict[str, Any]] = []   # shell scripts that run a risky command
+    tasks: List[Dict[str, Any]] = []     # make targets and package scripts that do
     script_like = [f for f in files if f.endswith((".sh", ".bash", ".zsh", "Makefile", "Justfile", ".yml", ".yaml", "Jenkinsfile", ".ps1"))
                    or os.path.basename(f) in ("Makefile", "Jenkinsfile", "Taskfile.yml")]
     for rel in script_like:
         text = read_text(project, rel)
         if not text:
             continue
-        for pattern, label in RISK_PATTERNS:
-            if re.search(pattern, text):
-                entry = blocked.setdefault(label, {"pattern": RISK_BLOCK[label], "evidence": []})
-                if rel not in entry["evidence"]:
-                    entry["evidence"].append(rel)
+        labels = risk_labels(text)
+        for label in labels:
+            entry = blocked.setdefault(label, {"pattern": RISK_BLOCK[label], "evidence": []})
+            if rel not in entry["evidence"]:
+                entry["evidence"].append(rel)
+        if labels and rel.endswith(RUNNABLE_SCRIPT):
+            scripts.append({"path": rel, "runs": labels})
+        if os.path.basename(rel) == "Makefile":
+            d = os.path.dirname(rel)
+            for target, body in make_targets(text):
+                found = risk_labels(body)
+                if found:
+                    tasks.append({"pattern": rf"\bmake\b(.*\s)?{re.escape(target)}(\s|$)", "reason": f"make {target} (runs {', '.join(found)})",
+                                  "evidence": [rel], "native": [f"make {target}"] + ([f"make -C {d} {target}"] if d else [])})
         if rel.startswith(".github/workflows/") or rel in ("bitbucket-pipelines.yml", ".gitlab-ci.yml", "Jenkinsfile", ".circleci/config.yml"):
             ci_files.append(rel)
             for branch in deploy_branches(rel, text):
                 protected.setdefault(branch, []).append(rel)
+    for rel in files:
+        if os.path.basename(rel) != "package.json" or FIXTURE_DIRS.intersection(rel.split("/")):
+            continue
+        try:
+            pkg_scripts = json.loads(read_text(project, rel)).get("scripts", {}) or {}
+        except (ValueError, AttributeError):
+            continue
+        for name, body in pkg_scripts.items():
+            found = risk_labels(body) if isinstance(body, str) else []
+            if found and re.match(r"^[\w:.-]+$", name):
+                tasks.append({"pattern": rf"\b(npm|pnpm|yarn|bun)\s+(run\s+)?{re.escape(name)}(\s|$)", "reason": f"package script {name} (runs {', '.join(found)})",
+                              "evidence": [rel], "native": [f"npm run {name}", f"pnpm run {name}", f"pnpm {name}", f"yarn {name}", f"yarn run {name}", f"bun run {name}"]})
     default = default_branch(project)
     if default:
         protected.setdefault(default, []).append(".git (default branch)")
     for b in ("main", "master"):
         if b not in protected and any(f"refs/heads/{b}" in x or x.endswith(b) for x in [default or ""]):
             protected.setdefault(b, [])
-    return {"blocked": blocked, "protected": protected, "ci": ci_files, "default_branch": default}
+    return {"blocked": blocked, "protected": protected, "ci": ci_files, "default_branch": default,
+            "scripts": scripts, "tasks": tasks}
+
+
+def risk_labels(text: str) -> List[str]:
+    return [label for pattern, label in RISK_PATTERNS if re.search(pattern, text)]
+
+
+def make_targets(text: str) -> List[Tuple[str, str]]:
+    """(target, recipe) pairs from a Makefile."""
+    out: List[Tuple[str, str]] = []
+    name: Optional[str] = None
+    body: List[str] = []
+    for line in text.splitlines():
+        m = re.match(r"^([A-Za-z0-9_.-]+)\s*:(?!=)", line)
+        if m:
+            if name:
+                out.append((name, "\n".join(body)))
+            name, body = m.group(1), []
+        elif name and (line.startswith("\t") or line.startswith("  ")):
+            body.append(line)
+    if name:
+        out.append((name, "\n".join(body)))
+    return [(n, b) for n, b in out if not n.startswith(".")]
 
 
 def deploy_branches(rel: str, text: str) -> List[str]:
@@ -459,8 +545,11 @@ def detect_secrets(project: str, files: List[str]) -> Dict[str, Any]:
     merely has 'secret' in its name."""
     hits: Dict[str, List[str]] = {}
     exact: List[str] = []
+    safe: List[str] = []
     for rel in files:
         if rel.endswith(SECRET_SAFE_SUFFIXES):
+            if any(crewlib.glob_match(g, rel) for g in SECRET_GLOBS):
+                safe.append(rel)
             continue
         base = os.path.basename(rel)
         matched = None
@@ -482,7 +571,7 @@ def detect_secrets(project: str, files: List[str]) -> Dict[str, Any]:
         if g in EXACT_GLOBS and g not in globs:
             globs.append(g)
     globs.extend(p for p in exact if p not in globs)
-    return {"globs": globs, "found": hits}
+    return {"globs": globs, "found": hits, "safe_examples": safe}
 
 
 def detect_test_paths(files: List[str]) -> List[str]:
@@ -637,15 +726,24 @@ def scan(project: str, verify: bool = False, forced_roles: Optional[List[str]] =
         comp["commands"] = detect_commands(project, comp, files)
     if verify:
         verify_commands(project, comps)
-    risk = detect_risk(project, files)
-    secrets = detect_secrets(project, files)
+    real = [f for f in files if not FIXTURE_DIRS.intersection(f.split("/")[:-1])]  # sample data is not policy evidence
+    risk = detect_risk(project, real)
+    secrets = detect_secrets(project, real)
     test_paths = detect_test_paths(files)
     contracts = detect_contracts(project, files, comps)
     roles = propose_roles(comps, files, forced_roles)
+    builders = [n for n in roles if n not in ("tester", "reviewer")]
+    single = len(builders) == 1 and roles[builders[0]].get("owns") == ["**"]
+    if single and builders[0] == "backend" and not {"python-api", "node-api"} & set(roles["backend"].get("stacks", [])):
+        # One package that is not a service: "backend" would be a guess, so call the role what it is.
+        role = roles.pop("backend")
+        role["agent"] = "crew-builder"
+        roles = dict([("builder", role)] + list(roles.items()))
     protected = sorted(set(list(risk["protected"].keys()) + ["main", "master"]))
-    blocked = [{"pattern": p, "reason": r, "evidence": ["always"]} for p, r in ALWAYS_BLOCKED]
+    blocked = [{"pattern": p, "reason": r, "evidence": ["always"], "native": []} for p, r in ALWAYS_BLOCKED]
     for label, entry in sorted(risk["blocked"].items()):
-        blocked.append({"pattern": entry["pattern"], "reason": label, "evidence": entry["evidence"]})
+        blocked.append({"pattern": entry["pattern"], "reason": label, "evidence": entry["evidence"], "native": RISK_NATIVE.get(label, [])})
+    blocked.extend(risk["tasks"])
     return {
         "version": 1,
         "project": os.path.abspath(project),
@@ -656,9 +754,12 @@ def scan(project: str, verify: bool = False, forced_roles: Optional[List[str]] =
         "protected_evidence": risk["protected"],
         "default_branch": risk["default_branch"],
         "ci_files": risk["ci"],
+        "single_package": single,
         "blocked_commands": blocked,
+        "blocked_scripts": risk["scripts"],
         "deny_read": secrets["globs"],
         "secrets_found": secrets["found"],
+        "safe_examples": secrets["safe_examples"],
         "test_paths": test_paths,
         "contracts": contracts,
     }
@@ -677,6 +778,7 @@ def roster_from_map(repo_map: Dict[str, Any]) -> Dict[str, Any]:
         "agents_may_push": True,
         "builders_may_edit_tests": False,
         "blocked_commands": [b["pattern"] for b in repo_map["blocked_commands"]],
+        "blocked_scripts": [s["path"] for s in repo_map.get("blocked_scripts", [])],
         "deny_read": repo_map["deny_read"],
         "test_paths": repo_map["test_paths"],
         "roles": roles,
@@ -685,73 +787,121 @@ def roster_from_map(repo_map: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def deny_rules_from_map(repo_map: Dict[str, Any]) -> Dict[str, Any]:
-    """Permission deny rules for the adopting repo's settings file: the second layer."""
-    deny = ["Bash(git push --force *)", "Bash(git push -f *)"]
-    keyword_rules = {
-        "pulumi": ["Bash(pulumi up *)", "Bash(pulumi destroy *)", "Bash(pulumi refresh *)", "Bash(pulumi import *)"],
-        "terraform": ["Bash(terraform apply *)", "Bash(terraform destroy *)"],
-        "kubectl": ["Bash(kubectl apply *)", "Bash(kubectl delete *)", "Bash(kubectl get secret *)"],
-        "helm": ["Bash(helm install *)", "Bash(helm upgrade *)", "Bash(helm uninstall *)"],
-        "docker push": ["Bash(docker push *)"],
-        "flyway": ["Bash(flyway migrate *)", "Bash(flyway clean *)"],
-        "alembic": ["Bash(alembic upgrade *)", "Bash(alembic downgrade *)"],
-        "npm publish": ["Bash(npm publish *)"],
-        "cargo publish": ["Bash(cargo publish *)"],
-        "twine": ["Bash(twine upload *)"],
-    }
-    for b in repo_map["blocked_commands"]:
-        for rule in keyword_rules.get(b["reason"], []):
-            if rule not in deny:
-                deny.append(rule)
-    for g in repo_map["deny_read"]:
-        rule = f"Read({'./' + g if not g.startswith('**') else './' + g})"
+    """Claude Code permission deny rules for everything the policy can say natively.
+
+    These are enforced by Claude Code itself, in every permission mode, for the main
+    session and every subagent. The hook covers what a rule cannot express: the
+    current branch, who is acting, and spellings a prefix rule does not match."""
+    deny: List[str] = []
+
+    def add(rule: str) -> None:
         if rule not in deny:
             deny.append(rule)
+
+    for prefix in ("git push --force", "git push -f", "git push --force-with-lease", "git push --mirror",
+                   "gh pr merge", "glab mr merge"):
+        add(f"Bash({prefix} *)")
+    for branch in repo_map["protected_branches"]:
+        if not re.search(r"[*?\[]", branch):
+            add(f"Bash(git push * {branch})")
+            add(f"Bash(git push * HEAD:{branch})")
+    for b in repo_map["blocked_commands"]:
+        for prefix in b.get("native", []):
+            add(f"Bash({prefix} *)")
+    for script in repo_map.get("blocked_scripts", []):
+        path = script["path"]
+        for prefix in (f"./{path}", path, f"bash {path}", f"sh {path}"):
+            add(f"Bash({prefix} *)")
+    for g in repo_map["deny_read"]:
+        # A '**/name' glob matches at any depth. An exact path is anchored at the project root with '/'.
+        add(f"Read({g})" if g.startswith("**/") else f"Read(/{g})")
+    if any(g.endswith(".*") or g.endswith("*") for g in repo_map["deny_read"]):
+        # Committed examples such as .env.example stay readable. A '!' rule carves out of the rules before it.
+        for suffix in crewlib.SAFE_SUFFIXES:
+            add(f"Read(!**/*{suffix})")
     return {"permissions": {"deny": deny}}
+
+
+def merge_settings(project: str, which: str, rules: Dict[str, Any]) -> Tuple[str, int]:
+    """Add the deny rules to a Claude Code settings file, keeping everything already there.
+    Returns (relative path, number of rules added)."""
+    name = "settings.json" if which == "project" else "settings.local.json"
+    path = os.path.join(project, ".claude", name)
+    data: Dict[str, Any] = {}
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except ValueError as exc:
+            raise SystemExit(f".claude/{name} is not valid JSON ({exc}). Fix it first; nothing was changed.")
+        if not isinstance(data, dict):
+            raise SystemExit(f".claude/{name} must hold a JSON object. Nothing was changed.")
+    perms = data.setdefault("permissions", {})
+    if not isinstance(perms, dict) or not isinstance(perms.setdefault("deny", []), list):
+        raise SystemExit(f"permissions.deny in .claude/{name} has an unexpected shape. Nothing was changed.")
+    added = [r for r in rules["permissions"]["deny"] if r not in perms["deny"]]
+    perms["deny"].extend(added)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    return f".claude/{name}", len(added)
 
 
 # ------------------------------------------------------------------- outputs
 
 def render_markdown(repo_map: Dict[str, Any]) -> str:
-    lines = [f"# Skeleton Crew proposal for {os.path.basename(repo_map['project']) or repo_map['project']}", ""]
-    lines.append(f"Scanned {repo_map['file_count']} files. Nothing has been written.")
+    name = os.path.basename(repo_map["project"]) or repo_map["project"]
+    lines = [f"# Agent policy proposed for {name}", ""]
+    lines.append(f"Scanned {repo_map['file_count']} files. Nothing has been written. Every line lists the evidence behind it.")
     lines.append("")
-    lines.append("## Components")
-    if not repo_map["components"]:
-        lines.append("- No manifests found. This looks like an empty or unusual repository; one builder will own everything unless you name roles.")
-    for c in repo_map["components"]:
-        lines.append(f"- `{c['dir'] or '.'}`: {', '.join(c['stacks'])}  (evidence: {', '.join(c['evidence'][:3])})")
-        for cmd in c["commands"]:
-            status = "" if cmd["verified"] is None else ("  verified" if cmd["verified"] else f"  FAILED exit {cmd.get('exit_code')}")
-            lines.append(f"    - {cmd['kind']}: `{cmd['command']}`{status}")
-    lines.append("")
-    lines.append("## Proposed roles")
-    for name, role in repo_map["roles"].items():
-        if name in ("tester", "reviewer"):
-            continue
-        lines.append(f"- **{name}** (agent `{role['agent']}`) owns {', '.join('`%s`' % o for o in role['owns'])}")
-        if role.get("checks"):
-            lines.append(f"    - checks: {'; '.join('`%s`' % c for c in role['checks'])}")
-        if role.get("skills"):
-            lines.append(f"    - skills: {', '.join(role['skills'])}")
-        lines.append(f"    - evidence: {', '.join(role['evidence'][:4])}")
-    lines.append("- **tester** (agent `crew-tester`) edits only " + ", ".join("`%s`" % t for t in repo_map["test_paths"]))
-    lines.append("- **reviewer** (agent `crew-reviewer`) edits nothing")
-    lines.append("")
-    lines.append("## Gates")
-    lines.append(f"- Protected branches: {', '.join('`%s`' % b for b in repo_map['protected_branches'])}")
+    lines.append("## Gates: for every session and every subagent")
+    lines.append(f"- Protected branches (no push, merge or hard reset): {', '.join('`%s`' % b for b in repo_map['protected_branches'])}")
     for b, ev in repo_map["protected_evidence"].items():
         lines.append(f"    - `{b}`: {', '.join(ev)}")
     lines.append("- Blocked commands:")
     for b in repo_map["blocked_commands"]:
         lines.append(f"    - {b['reason']}: `{b['pattern']}`  ({', '.join(b['evidence'][:3])})")
+    for sc in repo_map.get("blocked_scripts", []):
+        lines.append(f"    - script `{sc['path']}`: runs {', '.join(sc['runs'])}")
     lines.append(f"- Deny read: {', '.join('`%s`' % g for g in repo_map['deny_read'])}")
     for g, found in repo_map["secrets_found"].items():
         lines.append(f"    - {g}: {', '.join(found[:3])}{' ...' if len(found) > 3 else ''}")
+    if repo_map.get("safe_examples"):
+        lines.append(f"    - left readable (examples): {', '.join(repo_map['safe_examples'][:4])}")
+    native = deny_rules_from_map(repo_map)["permissions"]["deny"]
+    lines.append(f"- {len(native)} of these become Claude Code permission deny rules; the hook enforces the rest.")
+    lines.append("")
+    lines.append("## Roles: for crew subagents and agent-team teammates")
+    if repo_map.get("single_package"):
+        lines.append("This repository is one package, so there is one builder and path ownership does not divide it. "
+                     "What the roles add here is separation of duties: the builder cannot rewrite existing tests, "
+                     "the tester edits tests only and the reviewer edits nothing. Name areas with `--roles` to split it.")
+    for rname, role in repo_map["roles"].items():
+        if rname in ("tester", "reviewer"):
+            continue
+        lines.append(f"- **{rname}** (agent `{role['agent']}`) may edit only {', '.join('`%s`' % o for o in role['owns'])}")
+        if role.get("checks"):
+            lines.append(f"    - checks: {'; '.join('`%s`' % c for c in role['checks'])}")
+        if role.get("skills"):
+            lines.append(f"    - skills: {', '.join(role['skills'])}")
+        lines.append(f"    - evidence: {', '.join(role['evidence'][:4])}")
+    lines.append("- **tester** (agent `crew-tester`) may edit only " + ", ".join("`%s`" % t for t in repo_map["test_paths"]))
+    lines.append("- **reviewer** (agent `crew-reviewer`) edits nothing")
+    lines.append("- Builders may add tests but not change or remove ones already on the base branch.")
     if repo_map["contracts"]:
-        lines.append("- Contracts (imported across components, flagged for cross review):")
+        lines.append("- Shared files (imported across areas; listed in the agent files, not enforced):")
         for c in repo_map["contracts"][:8]:
             lines.append(f"    - `{c['path']}` used by {', '.join(x or '.' for x in c['imported_from'])}")
+    lines.append("")
+    lines.append("## What the scan found")
+    if not repo_map["components"]:
+        lines.append("- No manifests found. One builder owns everything unless you name roles with `--roles`.")
+    for c in repo_map["components"]:
+        lines.append(f"- `{c['dir'] or '.'}`: {', '.join(c['stacks'])}  (evidence: {', '.join(c['evidence'][:3])})")
+        for cmd in c["commands"]:
+            status = "" if cmd["verified"] is None else ("  verified" if cmd["verified"] else f"  FAILED exit {cmd.get('exit_code')}")
+            lines.append(f"    - {cmd['kind']}: `{cmd['command']}`{status}")
     lines.append("")
     lines.append("Accept with `--apply`, or name roles with `--roles backend,ui`.")
     return "\n".join(lines)
@@ -771,9 +921,9 @@ def render_html(repo_map: Dict[str, Any]) -> str:
     code{font-family:var(--mono);font-size:.85em;background:var(--line);padding:1px 5px;border-radius:3px;word-break:break-all}
     ul{margin:4px 0 0;padding-left:18px}li{margin:2px 0}.muted{color:var(--fg2)}.gate{border-color:var(--gate)}
     """
-    parts = [f"<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{name} crew</title><style>{css}</style><div class='wrap'>"]
-    parts.append(f"<h1>{name}</h1><p class='muted'>Team proposed by Skeleton Crew from {repo_map['file_count']} files. Every item lists the evidence behind it.</p>")
-    parts.append("<h2>Team</h2><div class='grid'>")
+    parts = [f"<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{name} agent policy</title><style>{css}</style><div class='wrap'>"]
+    parts.append(f"<h1>{name}</h1><p class='muted'>Agent policy derived by Skeleton Crew from {repo_map['file_count']} files. Every item lists the evidence behind it.</p>")
+    parts.append("<h2>Roles</h2><div class='grid'>")
     for rname, role in repo_map["roles"].items():
         if rname in ("tester", "reviewer"):
             continue
@@ -787,11 +937,12 @@ def render_html(repo_map: Dict[str, Any]) -> str:
     pb = "".join(f"<li><code>{h.escape(b)}</code> <span class='muted'>{h.escape(', '.join(repo_map['protected_evidence'].get(b, [])))}</span></li>" for b in repo_map["protected_branches"])
     parts.append(f"<div class='card gate'><div class='n'>protected branches</div><ul>{pb}</ul></div>")
     bc = "".join(f"<li>{h.escape(b['reason'])} <span class='muted'>{h.escape(', '.join(b['evidence'][:2]))}</span></li>" for b in repo_map["blocked_commands"])
+    bc += "".join(f"<li><code>{h.escape(sc['path'])}</code> <span class='muted'>runs {h.escape(', '.join(sc['runs']))}</span></li>" for sc in repo_map.get("blocked_scripts", []))
     parts.append(f"<div class='card gate'><div class='n'>blocked commands</div><ul>{bc}</ul></div>")
     dr = "".join(f"<li><code>{h.escape(g)}</code></li>" for g in repo_map["deny_read"])
     parts.append(f"<div class='card gate'><div class='n'>deny read</div><ul>{dr}</ul></div></div>")
     if repo_map["contracts"]:
-        parts.append("<h2>Contracts</h2><div class='card'><ul>" + "".join(f"<li><code>{h.escape(c['path'])}</code> <span class='muted'>used by {h.escape(', '.join(x or '.' for x in c['imported_from']))}</span></li>" for c in repo_map["contracts"]) + "</ul></div>")
+        parts.append("<h2>Shared files</h2><div class='card'><ul>" + "".join(f"<li><code>{h.escape(c['path'])}</code> <span class='muted'>used by {h.escape(', '.join(x or '.' for x in c['imported_from']))}</span></li>" for c in repo_map["contracts"]) + "</ul></div>")
     parts.append("</div>")
     return "".join(parts)
 
@@ -823,7 +974,7 @@ def render_agent(kind: str, role_name: str, role: Dict[str, Any], roster: Dict[s
             managed.append("Check commands found in this repository:")
             managed.extend(f"- `{c}`" for c in checks)
     if roster.get("cross_review"):
-        managed.append("Shared contracts (a change here needs a second look from the other owner):")
+        managed.append("Shared files, imported from more than one area. Say so in your report when you change one:")
         managed.extend(f"- `{c}`" for c in roster["cross_review"])
     managed.append(f"Protected branches: {', '.join('`%s`' % b for b in roster['protected_branches'])}. Never push to them or merge into them.")
     body = template.replace("{{ROLE}}", role_name).replace("{{TITLE}}", title).replace("{{AGENT}}", role["agent"])
@@ -866,7 +1017,7 @@ def apply(project: str, repo_map: Dict[str, Any], force: bool) -> List[str]:
         json.dump(repo_map, fh, indent=2)
         fh.write("\n")
     written.append(os.path.relpath(map_path, project))
-    html_path = os.path.join(crew_dir, "team.html")
+    html_path = os.path.join(crew_dir, "policy.html")
     with open(html_path, "w", encoding="utf-8") as fh:
         fh.write(render_html(repo_map))
     written.append(os.path.relpath(html_path, project))
@@ -893,19 +1044,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--project", default=os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
     ap.add_argument("--json", action="store_true", help="print the repo map as JSON instead of markdown")
     ap.add_argument("--verify", action="store_true", help="run each detected check command and record whether it passes")
-    ap.add_argument("--apply", action="store_true", help="write the roster, repo map, team chart and agent files")
+    ap.add_argument("--apply", action="store_true", help="write the roster, repo map, policy page, deny rules and agent files")
     ap.add_argument("--force", action="store_true", help="with --apply, replace an existing roster")
     ap.add_argument("--roles", default="", help="comma-separated roles to create regardless of detection, e.g. backend,ui")
+    ap.add_argument("--merge-settings", choices=("project", "local"),
+                    help="add the permission deny rules to .claude/settings.json (project) or .claude/settings.local.json (local)")
     args = ap.parse_args(argv)
     project = os.path.abspath(args.project)
     forced = [r.strip() for r in args.roles.split(",") if r.strip()] or None
+    if args.merge_settings and not args.apply:
+        # Merge the rules written by an earlier --apply, as they are, including the lead's edits.
+        deny_path = os.path.join(project, ".crew", "deny-rules.json")
+        if not os.path.isfile(deny_path):
+            raise SystemExit("No .crew/deny-rules.json yet. Run with --apply first, or pass --apply --merge-settings together.")
+        with open(deny_path, "r", encoding="utf-8") as fh:
+            rules = json.load(fh)
+        path, added = merge_settings(project, args.merge_settings, rules)
+        print(f"Added {added} deny rules to {path} ({len(rules['permissions']['deny']) - added} were already there).")
+        return 0
     repo_map = scan(project, verify=args.verify, forced_roles=forced)
     if args.apply:
         written = apply(project, repo_map, args.force)
         print("Written:")
         for w in written:
             print("  " + w)
-        print("\nSecond layer (permission deny rules) is in .crew/deny-rules.json; merge it into .claude/settings.json or settings.local.json after reading it.")
+        if args.merge_settings:
+            path, added = merge_settings(project, args.merge_settings, deny_rules_from_map(repo_map))
+            print(f"\nAdded {added} permission deny rules to {path}.")
+        else:
+            print("\nThe permission deny rules are in .crew/deny-rules.json and are not active yet. "
+                  "Add them with --merge-settings project (shared, committed) or --merge-settings local (this machine only).")
         return 0
     if args.json:
         print(json.dumps(repo_map, indent=2))
