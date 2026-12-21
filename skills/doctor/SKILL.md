@@ -1,6 +1,6 @@
 ---
 name: doctor
-description: Check that the Skeleton Crew policy is actually in force in this repository. Reports whether the roster is valid, whether the role agents exist, whether the permission deny rules are in a settings file, any allow rule that pre-approves a blocked command, and paths no role owns.
+description: Check that the Skeleton Crew policy is actually in force in this repository. Reports whether the roster is valid, whether the role agents exist, whether the permission deny rules are in a settings file, whether the sandbox is on, any allow rule that pre-approves a blocked command, and paths no role owns.
 allowed-tools: Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/doctor.py" *), Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/scan_repo.py" --project * --merge-settings *)
 ---
 # Check the policy is in force

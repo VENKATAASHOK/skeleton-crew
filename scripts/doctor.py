@@ -123,6 +123,23 @@ def run(project: str) -> List[Check]:
     else:
         checks.append(("PASS", "deny rules", f"all {len(recommended)} recommended rules present"))
 
+    if roster.get("deny_read"):
+        sandbox_on = False
+        home = os.path.expanduser("~")
+        for path in (os.path.join(home, ".claude", "settings.json"), os.path.join(project, ".claude", "settings.json"),
+                     os.path.join(project, ".claude", "settings.local.json")):
+            box = read_settings(path).get("sandbox")
+            if isinstance(box, dict) and "enabled" in box:
+                sandbox_on = bool(box["enabled"])  # later files override earlier ones
+        read_rules = sum(1 for r in deny if r.startswith("Read("))
+        if sandbox_on and read_rules:
+            checks.append(("PASS", "sandbox", f"on; Claude Code applies the {read_rules} Read deny rules to every shell command at the OS level"))
+        elif sandbox_on:
+            checks.append(("WARN", "sandbox", "on, but no Read deny rules are in a settings file, so the sandbox does not hide the deny_read paths. " + how))
+        else:
+            checks.append(("WARN", "sandbox", "off. The hook stops commands that name a deny_read path, but a recursive tool such as grep -r or tar can still read one it was not pointed at. "
+                           "Turn the sandbox on with /sandbox: Claude Code then applies the Read deny rules to every shell command"))
+
     conflicts = []
     for rule in allow:
         m = re.match(r"Bash\((.+)\)", rule)

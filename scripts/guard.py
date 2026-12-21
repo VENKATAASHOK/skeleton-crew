@@ -106,6 +106,11 @@ def check_git(cmds: List[Cmd], roster: Dict[str, Any], agent_type: Optional[str]
             return (False, "no-merge", "Agents do not merge pull requests. Leave the PR for the lead to merge.")
         parts = shellparse.git_parts(cmd)
         if not parts:
+            if len(cmd.argv) > 1 and cmd.argv[0].startswith(("$", "`")):
+                # The command name is decided at run time. Judge the rest as if it were git.
+                d = check_git([Cmd(["git"] + cmd.argv[1:], cmd.redirects, cmd.cwd)], roster, agent_type)
+                if not d[0]:
+                    return (False, d[1], "The command name is held in a variable or substitution, and as a git command this is blocked. Write the command out plainly. " + d[2])
             continue
         sub, rest, repo = parts
         if sub in ("commit", "push", "merge") and any(a.lower().startswith("core.hookspath=") for a in cmd.argv):
@@ -175,6 +180,20 @@ def check_git(cmds: List[Cmd], roster: Dict[str, Any], agent_type: Optional[str]
             longs, _, _ = shellparse.parse_args(rest)
             if "--hard" in longs and protected(branch(repo)):
                 return (False, "protected-branch", "A hard reset on a protected branch is blocked.")
+        elif sub == "symbolic-ref":
+            _, _, pos = shellparse.parse_args(rest, (), "m")
+            if len(pos) == 2 and pos[0] == "HEAD" and pos[1].startswith("refs/heads/"):
+                switched[repo] = pos[1][len("refs/heads/"):]
+        elif sub == "update-ref":
+            _, _, pos = shellparse.parse_args(rest, (), "m")
+            refs = pos[:1]
+            fed = cmd.heredoc or next((t for op, t in cmd.redirects if op == "<<<"), None)
+            if fed:  # git update-ref --stdin reads 'update <ref> <new>' lines
+                refs += re.findall(r"refs/heads/\S+", fed)
+            for ref in refs:
+                name = (branch(repo) or "") if ref in ("HEAD", "@") else ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ""
+                if protected(name):
+                    return (False, "protected-branch", f"Moving or deleting protected branch '{name}' with update-ref is blocked. Open a pull request instead.")
     return ALLOW
 
 
@@ -383,6 +402,10 @@ def check_role_bash(cmds: List[Cmd], role_name: Optional[str], role: Dict[str, A
             parts = shellparse.git_parts(cmd)
             if cmd.name == "patch" or (parts and parts[0] in GIT_MUTATING and not (parts[0] == "stash" and parts[1][:1] in (["list"], ["show"]))):
                 return (False, "reviewer-read-only", "The reviewer does not change files, the index or history. Write findings in the review instead.")
+        patched = shellparse.patch_targets(cmd)
+        if patched is not None and patched[0] is None:
+            return (False, "tests-only" if role_name == "tester" else "ownership",
+                    "This patch cannot be read before it is applied (it comes from a pipe or a missing file), so the paths it changes cannot be checked. Save it to a file and apply that file.")
         for raw in targets:
             for path in expand_globs(raw, cmd.cwd):
                 rel = crewlib.relative_to_project(path, project, cmd.cwd)

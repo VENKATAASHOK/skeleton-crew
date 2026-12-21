@@ -45,6 +45,20 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(status, "WARN")
         self.assertIn("shared/", detail)  # shared/client.ts belongs to neither ui nor backend
 
+    def test_sandbox_state_is_reported(self):
+        scan_repo.apply(self.project, scan_repo.scan(self.project), force=False)
+        with open(os.path.join(self.project, ".crew", "deny-rules.json")) as fh:
+            rules = json.load(fh)
+        scan_repo.merge_settings(self.project, "project", rules)
+        local = os.path.join(self.project, ".claude", "settings.local.json")
+        with open(local, "w") as fh:
+            json.dump({"sandbox": {"enabled": False}}, fh)
+        self.assertEqual(self.status("sandbox")[0], "WARN")
+        with open(local, "w") as fh:
+            json.dump({"sandbox": {"enabled": True}}, fh)
+        status, detail = self.status("sandbox")
+        self.assertEqual(status, "PASS", detail)
+
     def test_conflicting_allow_rule(self):
         scan_repo.apply(self.project, scan_repo.scan(self.project), force=False)
         os.makedirs(os.path.join(self.project, ".claude"), exist_ok=True)

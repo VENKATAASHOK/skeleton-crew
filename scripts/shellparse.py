@@ -528,7 +528,133 @@ def write_targets(cmd: Cmd) -> Tuple[List[str], bool]:
             elif sub == "clean" and ("f" in shorts or "--force" in longs):
                 targets += [rel(p) for p in pos] or [rel(".")]
                 removes = True
+    patched = patch_targets(cmd)
+    if patched and patched[0]:
+        targets += patched[0]
+        removes = removes or patched[1]
     return targets, removes
+
+
+# -------------------------------------------------------------------- patches
+
+PATCH_LIMIT = 2_000_000
+PATCH_NO_WRITE = {"--check", "--stat", "--numstat", "--summary", "--dry-run"}
+
+
+def _toplevel(start: str) -> str:
+    """The working tree root above a directory, or the directory itself when there is none."""
+    d = start
+    for _ in range(64):
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return start
+
+
+def _strip_components(path: str, strip: Optional[int]) -> str:
+    if strip is None:
+        return os.path.basename(path)  # patch(1) without -p uses the file name alone
+    parts = path.split("/")
+    return "/".join(parts[strip:]) if len(parts) > strip else parts[-1]
+
+
+def patch_paths(text: str, strip: Optional[int] = 1) -> Tuple[List[str], bool]:
+    """Paths a unified or git diff changes, and whether it deletes or renames any."""
+    paths: List[str] = []
+    removes = False
+    for line in text.splitlines():
+        if line.startswith(("--- ", "+++ ")):
+            name = line[4:].split("\t")[0].strip()
+            if name == "/dev/null":
+                removes = removes or line.startswith("+++ ")
+                continue
+            name = _strip_components(name, strip)
+        elif line.startswith(("rename from ", "rename to ", "copy to ")):
+            removes = removes or line.startswith("rename from ")
+            name = line.split(" ", 2)[2].strip()
+        elif line.startswith("deleted file mode"):
+            removes = True
+            continue
+        else:
+            continue
+        if name and name not in paths:
+            paths.append(name)
+    return paths, removes
+
+
+def patch_targets(cmd: Cmd) -> Optional[Tuple[Optional[List[str]], bool]]:
+    """For a command that applies a patch (git apply, git am, patch): the files it would change.
+
+    None when the command applies no patch. (None, False) when it does but the patch cannot be
+    read here, for example because it arrives on a pipe. Otherwise (paths, removes)."""
+    name = cmd.name
+    sources: List[str] = []
+    strip: Optional[int] = 1
+    base = cmd.cwd
+    if name in ("git", "git.exe"):
+        parts = git_parts(cmd)
+        if not parts or parts[0] not in ("apply", "am"):
+            return None
+        sub, rest, repo = parts
+        longs, _, pos = parse_args(rest, ("--directory", "--exclude", "--include", "--whitespace", "--build-fake-ancestor", "--patch-format"))
+        if (set(longs) & PATCH_NO_WRITE and "--apply" not in longs) or set(longs) & {"--abort", "--continue", "--skip", "--quit", "--show-current-patch"}:
+            return [], False
+        for a in rest:
+            if re.match(r"^-p\d+$", a):
+                strip = int(a[2:])
+        base = _toplevel(repo)
+        sub_dir = _option_value(rest, ("--directory",))
+        if sub_dir:
+            base = os.path.join(base, sub_dir)
+        sources = [os.path.join(repo, p) for p in pos]
+    elif name in ("patch", "gpatch"):
+        longs, _, pos = parse_args(cmd.argv[1:], ("--strip", "--input", "--directory", "--output", "--reject-file", "--fuzz"), "pidorFDBYzgV")
+        if "--dry-run" in longs:
+            return [], False
+        strip = None
+        value = _option_value(cmd.argv[1:], ("-p", "--strip"))
+        for a in cmd.argv[1:]:
+            if re.match(r"^-p\d+$", a):
+                value = a[2:]
+        if value is not None and value.isdigit():
+            strip = int(value)
+        sub_dir = _option_value(cmd.argv[1:], ("-d", "--directory"))
+        if sub_dir:
+            base = os.path.join(base, sub_dir)
+        source = _option_value(cmd.argv[1:], ("-i", "--input")) or (pos[1] if len(pos) > 1 else None)
+        if pos:  # patch ORIGFILE [PATCHFILE] names the file to change outright
+            return [os.path.join(base, pos[0])], False
+        if source:
+            sources = [os.path.join(cmd.cwd, source)]
+    else:
+        return None
+    texts: List[str] = []
+    if not sources:
+        here = cmd.heredoc or next((t for op, t in cmd.redirects if op == "<<<"), None)
+        if here is not None:
+            texts.append(here)
+        else:
+            sources = [os.path.join(cmd.cwd, t) for op, t in cmd.redirects if op == "<"]
+    for src in sources:
+        try:
+            if os.path.getsize(src) > PATCH_LIMIT:
+                return None, False
+            with open(src, "r", encoding="utf-8", errors="replace") as fh:
+                texts.append(fh.read())
+        except OSError:
+            return None, False
+    if not texts:
+        return None, False
+    paths: List[str] = []
+    removes = False
+    for text in texts:
+        found, rm = patch_paths(text, strip)
+        removes = removes or rm
+        paths += [os.path.join(base, p) for p in found if os.path.join(base, p) not in paths]
+    return paths, removes
 
 
 def _option_value(args: List[str], names: Tuple[str, ...]) -> Optional[str]:

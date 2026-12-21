@@ -25,6 +25,11 @@ Repositioned: Skeleton Crew is the policy layer for subagents and agent teams, n
 - `"trace": true` in the roster logs the `agent_type` and role of every call, to confirm role rules reach subagents and teammates.
 - `doctor` reports paths no builder role owns.
 - The reviewer is denied git commands that change the working tree, index or history.
+- Patches are read before they are applied: `git apply`, `git am` and `patch` are judged by the files the patch changes. A crew agent may not apply a patch the guard cannot read, such as one piped in.
+- `git update-ref` and `git symbolic-ref` on a protected branch are blocked.
+- A git command whose name is held in a variable or substitution (`$GIT push origin main`) is judged as git.
+- `doctor` reports whether the sandbox is on. With it on, Claude Code applies the `Read` deny rules to every shell command.
+- `tests/test_bypass_matrix.py` lists every spelling the guard is known to catch and the ones it is known to miss.
 
 ### Fixed
 

@@ -58,7 +58,7 @@ In a repository that is a single package there is one builder that owns everythi
 
 ## Use the roles
 
-The generated agents are ordinary Claude Code agent definitions. Use them as subagents ("use the crew-backend agent to add the endpoint") or name them when spawning [agent-team](https://code.claude.com/docs/en/agent-teams) teammates ("spawn a teammate using the crew-ui agent type"). Agent teams leave it to you to keep teammates out of each other's files; the roles are that partition, enforced.
+The generated agents are ordinary Claude Code agent definitions. Use them as subagents ("use the crew-backend agent to add the endpoint") or name them when spawning [agent-team](https://code.claude.com/docs/en/agent-teams) teammates ("spawn a teammate using the crew-ui agent type"). Agent teams leave it to you to keep teammates out of each other's files; the roles are that partition. They are enforced for subagents today and not yet for teammates: see [Checking that role rules reach your agents](#checking-that-role-rules-reach-your-agents).
 
 Role rules apply to work done by a `crew-*` agent. Your main session is the lead: it gets the gates but not the role rules.
 
@@ -80,7 +80,7 @@ Each denial comes back to the model as one line naming the rule and what to do i
 
 | Rule | Who | Denied when |
 | --- | --- | --- |
-| Protected branches | everyone | push to, merge into, hard reset, delete or force-move a protected branch |
+| Protected branches | everyone | push to, merge into, hard reset, delete or force-move a protected branch, including with `git update-ref` |
 | No force push | everyone | any force variant |
 | No merge | everyone | merging a pull request by CLI, API call or MCP tool |
 | Commit and push policy | everyone | `agents_may_commit` or `agents_may_push` is false in the roster; `--no-verify` |
@@ -99,15 +99,17 @@ The first seven are safety rules: if the hook hits an internal error while check
 Be clear about this before you rely on it.
 
 - **File tools are exact.** Edit, Write, MultiEdit, NotebookEdit and Read name their path, and the hook resolves it, following symlinks. An out-of-ownership edit through these tools does not get through.
-- **The shell is best effort.** The hook parses each command rather than matching text. It follows `bash -c`, `eval`, `$(...)`, subshells, heredocs fed to a shell, wrappers such as `env`, `sudo` and `timeout`, `git -C` and `git -c`, `cd`, redirects, and write commands such as `sed -i`, `cp`, `mv`, `tee` and `git checkout -- path`. It cannot see what is decided at run time: a command name held in a variable, a script in another language that opens files itself, `git apply` of a patch, or a recursive tool such as `grep -r` or `tar` reading a secret it was not pointed at.
+- **The shell is best effort.** The hook parses each command rather than matching text. It follows `bash -c`, `eval`, `$(...)`, subshells, heredocs fed to a shell, wrappers such as `env`, `sudo` and `timeout`, `git -C` and `git -c`, `cd`, redirects, and write commands such as `sed -i`, `cp`, `mv`, `tee` and `git checkout -- path`. It reads a patch before `git apply`, `git am` or `patch` runs and judges the files it changes; a crew agent may not apply a patch the hook cannot read, such as one piped in. A git command whose name is held in a variable (`$GIT push origin main`) is judged as git. It cannot see what is decided at run time: a subcommand or path held in a variable, a script in another language that works out its own paths, or a recursive tool such as `grep -r` or `tar` reading a secret it was not pointed at.
 - **Native deny rules are the same kind of thing.** Claude Code documents that a Bash deny rule stops the usual spelling of a command and not, for example, `git -C . push`. The hook covers many of those spellings; neither is a security boundary around a program.
-- **For a boundary, use the sandbox.** Claude Code's sandbox limits the filesystem and network at the OS level, whatever the command text says. Skeleton Crew is the policy layer on top, and it knows things the sandbox does not: roles, branches and which tests are established.
+- **For a boundary, use the sandbox.** Claude Code's sandbox limits the filesystem and network at the OS level, whatever the command text says. With it on, Claude Code applies the `Read` deny rules from your settings to every shell command, which closes the `grep -r` and `tar` gap for secrets. Skeleton Crew is the policy layer on top, and it knows things the sandbox does not: roles, branches and which tests are established.
 
-`/skeleton-crew:doctor` reports whether the deny rules are in a settings file, whether an allow rule pre-approves something the policy blocks, and which paths no role owns.
+`/skeleton-crew:doctor` reports whether the deny rules are in a settings file, whether the sandbox is on, whether an allow rule pre-approves something the policy blocks, and which paths no role owns.
+
+Every spelling the hook is known to catch, and the ones it is known to miss, are listed in [tests/test_bypass_matrix.py](tests/test_bypass_matrix.py).
 
 ### Checking that role rules reach your agents
 
-The hook recognises a role by the `agent_type` Claude Code passes to hooks: the `name` in the agent file. This is verified for subagents. For agent-team teammates it is not yet verified: Claude Code's docs mention in-process teammates alongside these fields but do not say what `agent_type` a teammate carries, and say nothing about split-pane teammates. Confirm it in your own setup before relying on role rules there: add `"trace": true` to `.crew/roster.json`, have a `crew-*` agent make one edit, and read `.crew/guard.log`. Each line shows the `agent_type` received and the role it mapped to. An agent the hook does not recognise gets the gates but not the role rules.
+The hook recognises a role by the `agent_type` Claude Code passes to hooks: the `name` in the agent file. This is verified for subagents. **Agent-team teammates are not covered yet.** Tested with Claude Code 2.1.332 and in-process teammates: a teammate's `agent_type` is the name the lead gave it (`api-dev`), not the agent type it was spawned with (`crew-backend`), so the hook does not map it to a role. A teammate still gets the gates (merges, protected branches, blocked commands, secrets) but can edit outside its role's paths. Split-pane teammates are untested. A fix that reads the teammate's agent type from the team config is planned for 0.3.0. To see what your own setup passes, add `"trace": true` to `.crew/roster.json`, have a `crew-*` agent make one edit, and read `.crew/guard.log`. Each line shows the `agent_type` received and the role it mapped to. An agent the hook does not recognise gets the gates but not the role rules.
 
 ## Roster reference
 
