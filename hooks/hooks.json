@@ -1,5 +1,5 @@
 {
-  "description": "Skeleton Crew guard: denies merges, pushes to protected branches, blocked commands, secret reads and out-of-ownership edits before the tool runs.",
+  "description": "Skeleton Crew guard: denies merges, pushes to protected branches, blocked commands, secret reads and out-of-ownership edits before the tool runs. During a crew run it also holds the plan gate and file claims, and keeps the board in step when members start and stop.",
   "hooks": {
     "PreToolUse": [
       {
@@ -8,7 +8,9 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/guard.py"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/guard.py"
+            ],
             "timeout": 10,
             "statusMessage": "Skeleton Crew guard"
           }
@@ -20,9 +22,53 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/guard.py"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/guard.py"
+            ],
             "timeout": 10,
             "statusMessage": "Skeleton Crew guard"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/events.py"
+            ],
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/events.py"
+            ],
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "TeammateIdle": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/events.py"
+            ],
+            "timeout": 10
           }
         ]
       }

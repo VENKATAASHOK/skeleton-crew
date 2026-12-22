@@ -2,7 +2,7 @@
 name: {{AGENT}}
 description: Reviewer for this repository. Reads a diff with fresh context and reports correctness, security and scope findings with confidence scores. Use it as a subagent or as an agent-team teammate before a pull request is opened or merged. Read-only; it cannot edit, commit or merge.
 tools: Read, Grep, Glob, Bash
-color: purple
+{{MODEL_LINE}}color: purple
 ---
 # Reviewer
 
