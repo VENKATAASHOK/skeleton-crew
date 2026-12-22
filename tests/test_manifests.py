@@ -48,6 +48,11 @@ class ManifestTests(unittest.TestCase):
         self.assertFalse(re.search(pre[1]["matcher"], "Bash"))
         for entry in pre:
             self.assertEqual(entry["hooks"][0]["args"], ["${CLAUDE_PLUGIN_ROOT}/scripts/guard.py"])
+        for event in ("SubagentStart", "SubagentStop", "TeammateIdle"):
+            entries = h["hooks"][event]
+            self.assertEqual(len(entries), 1)
+            self.assertNotIn("matcher", entries[0])  # TeammateIdle takes none; the script filters the others
+            self.assertEqual(entries[0]["hooks"][0]["args"], ["${CLAUDE_PLUGIN_ROOT}/scripts/events.py"])
 
     def test_skills(self):
         skills_dir = os.path.join(ROOT, "skills")
@@ -72,8 +77,15 @@ class ManifestTests(unittest.TestCase):
             self.assertIn("{{MANAGED}}", text)
             self.assertIn("tools", fields)
 
+    def test_run_skill(self):
+        fields, text = frontmatter(os.path.join(ROOT, "skills", "run", "SKILL.md"))
+        self.assertEqual(fields["name"], "run")
+        self.assertIn("crew.py", fields["allowed-tools"])
+        for command in ("start", "brief", "task add", "plan", "approve", "task release", "board", "close"):
+            self.assertIn(command, text)
+
     def test_scripts_are_stdlib_only(self):
-        allowed = set("argparse glob json os re shlex subprocess sys time traceback typing html tempfile shutil unittest".split())
+        allowed = set("argparse glob json os re shlex subprocess sys time traceback typing html tempfile shutil unittest contextlib hashlib fcntl stat".split())
         for name in os.listdir(os.path.join(ROOT, "scripts")):
             if not name.endswith(".py"):
                 continue
@@ -82,7 +94,7 @@ class ManifestTests(unittest.TestCase):
                     m = re.match(r"^\s*(?:from|import)\s+([\w.]+)", line)
                     if m:
                         mod = m.group(1).split(".")[0]
-                        self.assertIn(mod, allowed | {"crewlib", "shellparse", "__future__"}, f"{name}: {mod}")
+                        self.assertIn(mod, allowed | {"crewlib", "shellparse", "crew", "guard", "report", "__future__"}, f"{name}: {mod}")
 
 
 if __name__ == "__main__":

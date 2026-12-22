@@ -2,7 +2,7 @@
 name: {{AGENT}}
 description: Tester for this repository. Writes and runs tests for a change someone else made, and reports the real output. Use it as a subagent or as an agent-team teammate after a change, or to reproduce a bug before it is fixed. It can edit test files only.
 tools: Read, Grep, Glob, Edit, Write, Bash
-color: green
+{{MODEL_LINE}}color: green
 ---
 # Tester
 

@@ -1,6 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+Skeleton Crew coordinates a team as well as limiting it: a run with a plan, file claims, verified completion, a review round and a report, each step backed by the hook. This reverses the 0.2.0 decision to leave coordination out. Members run as agent-team teammates or as subagents.
+
+### Added
+
+- `/skeleton-crew:run <request>`: the lead plans a request into tasks, you approve the plan, and the crew agents do the work as agent-team teammates or as subagents.
+- `scripts/crew.py`, the board, called as `.crew/crew`: `start`, `brief`, `task add|claim|done|release`, `plan`, `approve`, `claim`, `unclaim`, `post`, `board`, `close`. Run state lives in `.crew/runs/<id>/run.json`.
+- Plan gate: while a run is not approved, a crew member's edit is denied (`plan-gate`). `start`, `brief`, `plan`, `approve`, `close` and `task add` are denied to agents (`lead-only`).
+- Enforced claims: taking a task claims its files; an edit to a path another member holds is denied (`claimed`).
+- Verified done: `task done` runs the role's checks and keeps the task open on a failure or a timeout.
+- Run state is denied to file edits and shell writes for every caller, the lead's session included (`run-state`).
+- Generated agent files explain the board commands. Re-run `init` to refresh them.
+- Team mode: `team` in the roster (`mode`, `max_members`, `check_timeout`). `auto` runs members as teammates when agent teams are on. `max_members` is enforced when a task is claimed.
+- `scripts/events.py` on `SubagentStart`, `SubagentStop` and `TeammateIdle`: a new member is told the run's state and its role's tasks; a member that stops or idles while holding a task is sent back once, then its task and files are freed.
+- A teammate the hook cannot find in the team config cannot change files while a run is open (`unidentified`).
+- Optional `model` per role, written into the agent file's frontmatter.
+- Review round: `task done <id> --verdict approve|changes --report ...` for review tasks, reviewer only. `changes` records the round and reopens the review behind the follow-up tasks.
+- Run report: `scripts/report.py` writes `.crew/runs/<id>/report.html` on `close` and on `crew report`: tasks with check output, review rounds, members' edits, denials, timeline.
+- The hook logs each file-tool edit a crew member makes during a run (`EDIT` lines in `.crew/guard.log`), for the report.
+
+### Fixed
+
+- Role rules now reach agent-team teammates. A teammate's `agent_type` in hooks is its name, not its agent type, so it used to get the gates only. The hook now reads the agent type from the session's team config. Tested with Claude Code 2.1.332, in-process teammates.
+
+## 0.2.0
 
 Repositioned: Skeleton Crew is the policy layer for subagents and agent teams, not an agent team of its own. The planned request pipeline is dropped; Claude Code's agent teams do the coordinating.
 

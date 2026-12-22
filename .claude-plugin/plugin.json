@@ -1,10 +1,10 @@
 {
   "name": "skeleton-crew",
-  "version": "0.1.0",
-  "description": "Enforced roles for Claude Code subagents and agent teams, derived from your repo. Scans it, proposes path ownership, protected branches, blocked deploy commands and secret paths with evidence, then enforces them with permission deny rules and a hook: builders edit only what they own and cannot rewrite existing tests.",
+  "version": "0.3.0",
+  "description": "An agent team for Claude Code whose rules are enforced. Derives roles, path ownership, protected branches, blocked deploy commands and secret paths from your repo, then runs requests with that team: no edits before you approve the plan, enforced file claims, tasks done only when the checks pass, a reviewer that cannot edit, and a report of every run.",
   "author": { "name": "Ashok", "email": "mvashok554@gmail.com" },
   "homepage": "https://github.com/VENKATAASHOK/skeleton-crew",
   "repository": "https://github.com/VENKATAASHOK/skeleton-crew",
   "license": "MIT",
-  "keywords": ["guardrails", "hooks", "subagents", "agent-teams", "ownership", "permissions", "safety"]
+  "keywords": ["agent-teams", "subagents", "coordination", "guardrails", "hooks", "ownership", "permissions", "safety"]
 }

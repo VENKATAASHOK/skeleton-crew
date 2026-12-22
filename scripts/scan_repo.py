@@ -783,6 +783,9 @@ def roster_from_map(repo_map: Dict[str, Any]) -> Dict[str, Any]:
         "test_paths": repo_map["test_paths"],
         "roles": roles,
         "cross_review": [c["path"] for c in repo_map["contracts"]],
+        # How /skeleton-crew:run staffs a request. mode: auto uses agent-team teammates when
+        # agent teams are on and subagents otherwise. A role may also carry "model".
+        "team": {"mode": "auto", "max_members": max(2, min(len(roles), 5)), "check_timeout": 300},
     }
 
 
@@ -977,9 +980,22 @@ def render_agent(kind: str, role_name: str, role: Dict[str, Any], roster: Dict[s
         managed.append("Shared files, imported from more than one area. Say so in your report when you change one:")
         managed.extend(f"- `{c}`" for c in roster["cross_review"])
     managed.append(f"Protected branches: {', '.join('`%s`' % b for b in roster['protected_branches'])}. Never push to them or merge into them.")
+    managed.append("")
+    managed.append("On a crew run (the lead gives you a task id such as T1), use the board:")
+    if kind == "reviewer":
+        managed.append("- `.crew/crew board` shows the brief, the tasks and what changed hands.")
+        managed.append("- `.crew/crew task claim T1` takes your review task; `.crew/crew task done T1 --verdict approve --report \"<findings>\"` records an approval. `--verdict changes` records what must be fixed and reopens your task: the lead adds follow-up tasks and you look again when they are done.")
+        managed.append("- `.crew/crew post \"<finding>\" --task T2` leaves a finding on the task it concerns.")
+    else:
+        managed.append("- `.crew/crew task claim T1` before you edit. It claims the task's files for you; the hook denies edits to files another member holds, and all edits until the plan is approved.")
+        managed.append("- `.crew/crew claim <path>` if you need a file the task did not list. It must be inside your paths and not held by someone else.")
+        managed.append("- `.crew/crew task done T1 --report \"<what you changed>\"` when finished. It runs the checks itself and keeps the task open if one fails; read the output, fix, and run it again. Saying you are done is not done.")
+        managed.append("- `.crew/crew post \"<note>\"` for anything another member or the lead needs to know. `.crew/crew board` shows the run.")
+    managed.append("Run each board command by itself, written out plainly. You do not start, plan, approve or close a run; the lead does.")
     body = template.replace("{{ROLE}}", role_name).replace("{{TITLE}}", title).replace("{{AGENT}}", role["agent"])
     skills = role.get("skills", [])
     body = body.replace("{{SKILLS_LINE}}", ("skills:\n" + "".join(f"  - {s}\n" for s in skills)) if skills else "")
+    body = body.replace("{{MODEL_LINE}}", f"model: {role['model']}\n" if role.get("model") else "")
     body = body.replace("{{OWNS_SHORT}}", ", ".join(o.replace("/**", "") for o in owns) or "the whole repository")
     block = MANAGED_BEGIN + "\n" + "\n".join(managed) + "\n" + MANAGED_END
     return body.replace("{{MANAGED}}", block)
@@ -993,6 +1009,16 @@ def merge_managed(existing: str, fresh: str) -> str:
         _, tail = rest.split(MANAGED_END, 1)
         return head + MANAGED_BEGIN + new_block + MANAGED_END + tail
     return fresh
+
+
+def set_model(text: str, model: Optional[str]) -> str:
+    """Make an existing agent file's frontmatter carry the roster's model for the role.
+    A role without a model leaves the file's own model line alone."""
+    if not model or not text.startswith("---\n") or "\n---" not in text[4:]:
+        return text
+    head, rest = text[4:].split("\n---", 1)
+    lines = [line for line in head.split("\n") if not line.startswith("model:")]
+    return "---\n" + "\n".join(lines + [f"model: {model}"]) + "\n---" + rest
 
 
 def apply(project: str, repo_map: Dict[str, Any], force: bool) -> List[str]:
@@ -1027,7 +1053,7 @@ def apply(project: str, repo_map: Dict[str, Any], force: bool) -> List[str]:
         path = os.path.join(agents_dir, f"{role['agent']}.md")
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as fh:
-                fresh = merge_managed(fh.read(), fresh)
+                fresh = set_model(merge_managed(fh.read(), fresh), role.get("model"))
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(fresh)
         written.append(os.path.relpath(path, project))

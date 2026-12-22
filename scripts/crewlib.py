@@ -1,13 +1,20 @@
 """Shared helpers for Skeleton Crew scripts. Python 3.9+, standard library only."""
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
+
+try:
+    import fcntl
+except ImportError:  # Windows: no advisory locks; writes stay atomic but are not serialised
+    fcntl = None  # type: ignore
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import shellparse  # noqa: E402
@@ -15,6 +22,10 @@ import shellparse  # noqa: E402
 ROSTER_REL = os.path.join(".crew", "roster.json")
 MAP_REL = os.path.join(".crew", "repo-map.json")
 LOG_REL = os.path.join(".crew", "guard.log")
+RUNS_REL = os.path.join(".crew", "runs")
+LAUNCHER_REL = ".crew/crew"
+TICKET_SECONDS = 900  # a permission prompt can sit between the hook and the command
+TEAM_MODES = ("auto", "team", "delegate")
 
 # Recursive delete of the filesystem root or the home directory. Blocked with or without a roster.
 RM_ROOT_OR_HOME = r"^rm\s+(-\S+\s+)*(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+(\S+\s+)*(/|~|\$HOME|\$\{HOME\})/?\*?(\s|$)"
@@ -102,6 +113,18 @@ def validate_roster(roster: Dict[str, Any]) -> List[str]:
             seen_agents[agent] = name
         if name not in ("tester", "reviewer") and not role.get("owns"):
             problems.append(f"builder role {name} owns no paths")
+        if "model" in role and not (isinstance(role["model"], str) and re.match(r"^[A-Za-z0-9._\[\]-]+$", role["model"])):
+            problems.append(f"role {name}: model must be a model name such as sonnet, opus, haiku or inherit")
+    team = roster.get("team", {})
+    if not isinstance(team, dict):
+        problems.append("team must be an object")
+    else:
+        if team.get("mode", "auto") not in TEAM_MODES:
+            problems.append("team.mode must be one of: " + ", ".join(TEAM_MODES))
+        for key in ("max_members", "check_timeout"):
+            value = team.get(key, 1)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                problems.append(f"team.{key} must be a whole number of 1 or more")
     # Ownership overlap: two builder roles that could both match one path.
     builders = [(n, r.get("owns", [])) for n, r in roles.items() if n not in ("tester", "reviewer")]
     for i, (n1, o1) in enumerate(builders):
@@ -338,3 +361,198 @@ def read_json_stdin() -> Dict[str, Any]:
     if not raw.strip():
         return {}
     return json.loads(raw)
+
+
+# ------------------------------------------------------------- team identity
+
+def claude_config_dir() -> str:
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def team_agent_type(session_id: Optional[str], name: Optional[str]) -> Optional[str]:
+    """The agent type an agent-team teammate was spawned with, looked up by teammate name.
+
+    Hooks receive the teammate's name as agent_type, so the type has to come from the team
+    config Claude Code keeps for the session. That file is not a documented interface: any
+    surprise in it means 'unknown', never an error."""
+    member = team_member(session_id, name)
+    found = member.get("agentType") if member else None
+    return found if isinstance(found, str) and found else None
+
+
+def team_member(session_id: Optional[str], name: Optional[str]) -> Optional[Dict[str, Any]]:
+    """A teammate's entry in the session's team config, or None when the config cannot be
+    read or does not list that name."""
+    if not session_id or not name:
+        return None
+    path = os.path.join(claude_config_dir(), "teams", "session-" + str(session_id)[:8], "config.json")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            config = json.load(fh)
+        for member in config.get("members", []):
+            if isinstance(member, dict) and member.get("name") == name:
+                return member
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def is_teammate_id(agent_id: Optional[str], agent_type: Optional[str]) -> bool:
+    """Teammate ids are 'a<name>-<16 hex>' and hooks pass the name as agent_type; a
+    subagent's id is 'a<hex>'. Observed on Claude Code 2.1.332, not documented."""
+    if not agent_id or not agent_type:
+        return False
+    return bool(re.match(r"^a" + re.escape(agent_type) + r"-[0-9a-f]{8,}$", agent_id))
+
+
+# ------------------------------------------------------------------ run state
+
+def runs_dir(project: str) -> str:
+    return os.path.join(project, RUNS_REL)
+
+
+@contextlib.contextmanager
+def run_lock(project: str) -> Iterator[None]:
+    """Serialise writers of run state. Advisory, so only crew.py and the guard take part."""
+    os.makedirs(runs_dir(project), exist_ok=True)
+    fh = open(os.path.join(runs_dir(project), ".lock"), "a+")
+    try:
+        if fcntl:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if fcntl:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def write_json(path: str, data: Any) -> None:
+    """Write through a temporary file so a reader never sees half a document."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def current_run_id(project: str) -> Optional[str]:
+    try:
+        with open(os.path.join(runs_dir(project), "current"), "r", encoding="utf-8") as fh:
+            run_id = fh.read().strip()
+    except OSError:
+        return None
+    return run_id if re.match(r"^[A-Za-z0-9._-]+$", run_id) else None
+
+
+def run_file(project: str, run_id: str) -> str:
+    return os.path.join(runs_dir(project), run_id, "run.json")
+
+
+def load_run(project: str) -> Optional[Dict[str, Any]]:
+    """The open run, or None when there is none. Raises if the run file is unreadable."""
+    run_id = current_run_id(project)
+    if not run_id:
+        return None
+    path = run_file(project, run_id)
+    if not os.path.isfile(path):
+        return None
+    with open(path, "r", encoding="utf-8") as fh:
+        run = json.load(fh)
+    if not isinstance(run, dict):
+        raise ValueError("run.json must be a JSON object")
+    return run
+
+
+def claim_covers(paths: List[str], probe: str, is_dir: bool = False) -> bool:
+    """Whether a claim's paths cover a project-relative path. For a directory, also
+    whether the claim lies inside it, so removing the directory counts."""
+    if any_match(paths, probe):
+        return True
+    if is_dir:
+        prefix = probe.rstrip("/") + "/"
+        return any(p.startswith(prefix) for p in paths)
+    return False
+
+
+def paths_conflict(a: List[str], b: List[str]) -> Optional[str]:
+    """The first pattern of a that could name a path b also names, or None."""
+    for pa in a:
+        for pb in b:
+            if pa == pb or patterns_overlap(pa, pb) or glob_match(pa, pb) or glob_match(pb, pa):
+                return pa
+    return None
+
+
+def other_holder(run: Optional[Dict[str, Any]], agent_id: Optional[str], probe: str, is_dir: bool = False) -> Optional[Dict[str, Any]]:
+    """The claim that gives a path to a member other than agent_id, if any."""
+    if not run:
+        return None
+    for claim in run.get("claims", []):
+        if claim.get("holder") and claim.get("holder") == agent_id:
+            continue
+        if claim_covers(claim.get("paths", []), probe, is_dir):
+            return claim
+    return None
+
+
+# ------------------------------------------------------- caller tickets
+#
+# crew.py runs inside a Bash call, where nothing says which agent typed the command.
+# The guard does know: it sees agent_id and agent_type for the call. So when the guard
+# lets a crew command through, it leaves a ticket naming the caller, and crew.py picks
+# up the ticket whose arguments match its own. Two agents sending the identical command
+# in the same instant can receive each other's ticket; the board then shows who holds what.
+
+def crew_args(argv: List[str], project: str, cwd: str) -> Optional[List[str]]:
+    """The arguments of a crew.py call, or None if the command is something else."""
+    for i, word in enumerate(argv[:4]):
+        base = os.path.basename(word)
+        if base == "crew.py" or (base == "crew" and relative_to_project(word, project, cwd) == LAUNCHER_REL):
+            return argv[i + 1:]
+    return None
+
+
+def ticket_key(args: List[str]) -> str:
+    return hashlib.sha256("\0".join(args).encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def tickets_dir(project: str) -> str:
+    return os.path.join(runs_dir(project), ".tickets")
+
+
+def write_ticket(project: str, args: List[str], caller: Dict[str, Any]) -> None:
+    folder = tickets_dir(project)
+    os.makedirs(folder, exist_ok=True)
+    now = time.time()
+    for name in os.listdir(folder):  # drop tickets nobody collected
+        full = os.path.join(folder, name)
+        try:
+            if now - os.path.getmtime(full) > TICKET_SECONDS:
+                os.unlink(full)
+        except OSError:
+            pass
+    write_json(os.path.join(folder, f"{time.time_ns()}-{os.getpid()}.json"), dict(caller, key=ticket_key(args), at=now))
+
+
+def take_ticket(project: str, args: List[str]) -> Optional[Dict[str, Any]]:
+    """Collect the oldest fresh ticket left for these arguments. Each ticket is used once."""
+    folder = tickets_dir(project)
+    key = ticket_key(args)
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.endswith(".json"))
+    except OSError:
+        return None
+    for name in names:
+        full = os.path.join(folder, name)
+        try:
+            with open(full, "r", encoding="utf-8") as fh:
+                ticket = json.load(fh)
+            if ticket.get("key") != key or time.time() - float(ticket.get("at", 0)) > TICKET_SECONDS:
+                continue
+            os.unlink(full)  # whoever removes it owns it
+        except (OSError, ValueError):
+            continue
+        return ticket
+    return None

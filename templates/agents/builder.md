@@ -2,7 +2,7 @@
 name: {{AGENT}}
 description: {{TITLE}} builder for this repository. Makes code changes inside the paths it owns ({{OWNS_SHORT}}). Use it as a subagent or as an agent-team teammate for work in those areas; it cannot edit other areas, existing tests, or protected branches.
 tools: Read, Grep, Glob, Edit, Write, Bash
-{{SKILLS_LINE}}color: blue
+{{SKILLS_LINE}}{{MODEL_LINE}}color: blue
 ---
 # {{TITLE}} builder
 
