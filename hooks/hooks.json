@@ -3,7 +3,19 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Read",
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/guard.py"],
+            "timeout": 10,
+            "statusMessage": "Skeleton Crew guard"
+          }
+        ]
+      },
+      {
+        "matcher": "^mcp__.*merge",
         "hooks": [
           {
             "type": "command",

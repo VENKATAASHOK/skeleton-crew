@@ -41,6 +41,30 @@ def permission_rules(project: str) -> Tuple[List[str], List[str], List[str]]:
     return deny, allow, sources
 
 
+def unowned_paths(project: str, roster: Dict[str, Any]) -> List[str]:
+    """Top-level entries holding tracked files that no builder role owns and that are not tests."""
+    owns = [p for n, r in roster.get("roles", {}).items() if n not in ("tester", "reviewer") for p in (r.get("owns") or [])]
+    if not owns:
+        return []
+    try:
+        out = subprocess.run(["git", "-C", project, "ls-files", "-z"], capture_output=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if out.returncode != 0:
+        return []
+    tests = roster.get("test_paths", [])
+    found: List[str] = []
+    for rel in out.stdout.decode("utf-8", "replace").split("\0"):
+        if not rel or rel.startswith((".crew/", ".claude/", ".github/")) or "/" not in rel:
+            continue  # root files (README, licence, lockfiles) are the lead's unless a role claims them
+        if crewlib.any_match(owns, rel) or crewlib.any_match(tests, rel):
+            continue
+        top = rel.split("/")[0] + "/"
+        if top not in found:
+            found.append(top)
+    return found
+
+
 def run(project: str) -> List[Check]:
     checks: List[Check] = []
     v = sys.version_info
@@ -53,7 +77,7 @@ def run(project: str) -> List[Check]:
 
     roster_path = os.path.join(project, crewlib.ROSTER_REL)
     if not os.path.isfile(roster_path):
-        checks.append(("WARN", "roster", "no .crew/roster.json; only the default gates apply (protected main/master, no force push, no merge). Run /skeleton-crew:init"))
+        checks.append(("WARN", "roster", "no .crew/roster.json; only the default gates apply (protected main/master, no force push, no merge, no rm -rf of / or home). Run /skeleton-crew:init"))
         roster = crewlib.load_roster(project)
     else:
         try:
@@ -70,6 +94,14 @@ def run(project: str) -> List[Check]:
             agent_file = os.path.join(project, ".claude", "agents", f"{role.get('agent', 'crew-' + name)}.md")
             checks.append(("PASS" if os.path.isfile(agent_file) else "WARN", f"agent {name}",
                            os.path.relpath(agent_file, project) + ("" if os.path.isfile(agent_file) else " is missing; re-run init with --apply")))
+        unowned = unowned_paths(project, roster)
+        if unowned:
+            checks.append(("WARN", "ownership", f"{len(unowned)} top-level paths have files no builder role owns, so no crew builder may edit them: "
+                           + ", ".join(unowned[:6]) + (" ..." if len(unowned) > 6 else "") + ". Add them to a role's owns, or re-run init"))
+        elif any(n not in ("tester", "reviewer") for n in roster.get("roles", {})):
+            checks.append(("PASS", "ownership", "every tracked file is owned by a builder role or is a test"))
+        if roster.get("trace"):
+            checks.append(("WARN", "trace", "\"trace\": true is set in the roster: every tool call is logged to .crew/guard.log. Remove it when you have finished checking"))
 
     branch = crewlib.current_branch(project)
     if branch and crewlib.branch_is_protected(branch, roster):
@@ -83,12 +115,30 @@ def run(project: str) -> List[Check]:
     if os.path.isfile(deny_file):
         recommended = read_settings(deny_file).get("permissions", {}).get("deny", recommended)
     missing = [r for r in recommended if r not in deny]
+    how = "Add them with: scan_repo.py --merge-settings project (shared) or local (this machine)"
     if not sources:
-        checks.append(("WARN", "deny rules", "no permission rules found in any settings file. The guard is the only layer; add .crew/deny-rules.json to .claude/settings.local.json for a second one"))
+        checks.append(("WARN", "deny rules", "no permission rules found in any settings file, so only the hook is enforcing the policy. " + how))
     elif missing:
-        checks.append(("WARN", "deny rules", f"{len(missing)} recommended deny rules are missing: " + ", ".join(missing[:4]) + (" ..." if len(missing) > 4 else "")))
+        checks.append(("WARN", "deny rules", f"{len(missing)} of {len(recommended)} deny rules are not in any settings file: " + ", ".join(missing[:4]) + (" ..." if len(missing) > 4 else "") + ". " + how))
     else:
         checks.append(("PASS", "deny rules", f"all {len(recommended)} recommended rules present"))
+
+    if roster.get("deny_read"):
+        sandbox_on = False
+        home = os.path.expanduser("~")
+        for path in (os.path.join(home, ".claude", "settings.json"), os.path.join(project, ".claude", "settings.json"),
+                     os.path.join(project, ".claude", "settings.local.json")):
+            box = read_settings(path).get("sandbox")
+            if isinstance(box, dict) and "enabled" in box:
+                sandbox_on = bool(box["enabled"])  # later files override earlier ones
+        read_rules = sum(1 for r in deny if r.startswith("Read("))
+        if sandbox_on and read_rules:
+            checks.append(("PASS", "sandbox", f"on; Claude Code applies the {read_rules} Read deny rules to every shell command at the OS level"))
+        elif sandbox_on:
+            checks.append(("WARN", "sandbox", "on, but no Read deny rules are in a settings file, so the sandbox does not hide the deny_read paths. " + how))
+        else:
+            checks.append(("WARN", "sandbox", "off. The hook stops commands that name a deny_read path, but a recursive tool such as grep -r or tar can still read one it was not pointed at. "
+                           "Turn the sandbox on with /sandbox: Claude Code then applies the Read deny rules to every shell command"))
 
     conflicts = []
     for rule in allow:
@@ -104,7 +154,7 @@ def run(project: str) -> List[Check]:
             if rule not in conflicts:
                 conflicts.append(rule)
     if conflicts:
-        checks.append(("WARN", "allow rules", "these allow rules let the main session run commands the crew blocks: " + ", ".join(conflicts)))
+        checks.append(("WARN", "allow rules", "these allow rules pre-approve commands the policy blocks (the hook still denies them, but remove the rules): " + ", ".join(conflicts)))
     else:
         checks.append(("PASS", "allow rules", "no allow rule conflicts with the blocked commands"))
 

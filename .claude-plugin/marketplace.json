@@ -1,12 +1,12 @@
 {
   "name": "skeleton-crew",
   "owner": { "name": "Ashok" },
-  "description": "Skeleton Crew: guardrails and a generated agent team for Claude Code.",
+  "description": "Skeleton Crew: enforced roles for Claude Code subagents and agent teams, derived from your repo.",
   "plugins": [
     {
       "name": "skeleton-crew",
       "source": "./",
-      "description": "Guardrails and a generated agent team for Claude Code."
+      "description": "Enforced roles for Claude Code subagents and agent teams: path ownership, test integrity and gates derived from your repo."
     }
   ]
 }
